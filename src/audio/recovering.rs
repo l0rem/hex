@@ -3,6 +3,7 @@
 //! is not needed.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -184,6 +185,17 @@ struct PendingReplacement {
     /// the device's clock; its install must not remember a voice-processing
     /// failure.
     voice_isolation_skipped: bool,
+    /// Tells the open's worker nobody waits for it once this is dropped
+    /// unanswered (cancelled or replaced).
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for PendingReplacement {
+    fn drop(&mut self) {
+        if let Some(cancelled) = &self.cancelled {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub struct RecoveringAudioInput {
@@ -246,6 +258,7 @@ impl RecoveringAudioInput {
             voice_processing: input.voice_isolation.enabled(),
             voice_processing_fallback: false,
             allow_direct_airpods: true,
+            cancelled: None,
         })
         .and_then(|opened| match opened {
             Opened::Input(input) => Ok(*input),
@@ -380,6 +393,7 @@ impl RecoveringAudioInput {
         input.replacement = Some(PendingReplacement {
             receiver,
             voice_isolation_skipped: false,
+            cancelled: None,
         });
         (input, sender)
     }
@@ -773,6 +787,7 @@ impl RecoveringAudioInput {
         // opens; voice processing builds its own engine and cannot, so that
         // one open stays raw and the next idle pass restores it.
         let voice_isolation_skipped = self.voice_isolation.enabled() && renegotiate_rate;
+        let cancelled = Arc::new(AtomicBool::new(false));
         let request = OpenRequest {
             device_override: self.device_override.clone(),
             selected_device: self.selected_device.clone(),
@@ -784,6 +799,7 @@ impl RecoveringAudioInput {
             voice_processing: self.voice_isolation.enabled(),
             voice_processing_fallback: self.voice_isolation.is_fallback() || renegotiate_rate,
             allow_direct_airpods: true,
+            cancelled: Some(Arc::clone(&cancelled)),
         };
         self.route_generation = (self.route_generation_source)();
         let opener = self.opener.clone();
@@ -795,6 +811,7 @@ impl RecoveringAudioInput {
         self.replacement = Some(PendingReplacement {
             receiver,
             voice_isolation_skipped,
+            cancelled: Some(cancelled),
         });
     }
 

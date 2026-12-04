@@ -12,22 +12,37 @@
 //! app's call), and ignores the switch back while an input stream still runs.
 //! So Hex switches only from idle A2DP, and any other open (audio playing,
 //! another app's call, unsupported headsets, macOS before 26, the lab off)
-//! goes exactly as without the lab. `bluetoothd` brings the hands-free link up
-//! at its own cached call volume, so the A2DP volume is read first and written
-//! back as equal left and right levels through the link's settle window,
-//! unless the user changes it in the meantime; the switch back re-centres a
-//! balance the transition skewed. Every switch runs under one lock, so a
-//! release finishes before the next switch starts.
+//! goes exactly as without the lab, with the reason logged. A switch back
+//! the plug-in has not carried out stays pending and is retried until the
+//! headset reports A2DP or disappears; a new open on the same headset takes
+//! a pending switch back over instead of waiting for it.
+//!
+//! `bluetoothd` brings the hands-free link up at its own cached call volume,
+//! so the A2DP volume is read first (no switch when it cannot be) and written
+//! back as equal left and right levels before the microphone starts; a switch
+//! whose volume cannot be restored is undone. Through the link's settle
+//! window Hex then only lowers a louder level `bluetoothd` pushes again:
+//! any decrease (the user, Lower audio, or Mute while dictating) is kept.
 //!
 //! Ported from Airband (<https://tangled.org/kaeden.codes/airband>, commit
 //! 889e28c; `BluetoothAudioHardware.swift`, `HighStereoTransitionEngine.swift`,
 //! `StereoHFPVolumeController.swift`, `SystemAudioVolume.swift`), MIT License,
 //! Copyright (c) 2026 Kaeden Murphy. See `THIRD_PARTY_NOTICES.md`.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 mod core_audio;
+mod link;
+mod volume;
+
+use link::{log_quality, paired_output, quality};
+
+use volume::{
+    IdleRestore, Restore, balance_centred, channel_levels, rebalance, set_output_volume,
+    stable_volume,
+};
 
 /// The plug-in's `kBluetoothAudioDevicePropertyStereoHFPSupported` (`u32` 0/1).
 const STEREO_HFP_SUPPORTED: u32 = u32::from_be_bytes(*b"shsp");
@@ -48,17 +63,6 @@ const FORMAT_STEREO_HFP: u32 = 1;
 const A2DP: u32 = u32::from_be_bytes(*b"tacl");
 /// Bidirectional hands-free audio (Stereo HFP once upgraded).
 const SCO: u32 = u32::from_be_bytes(*b"tsco");
-
-/// Never restore a level quieter than this: it is left over from a fade.
-const MIN_RESTORABLE_VOLUME: f32 = 0.02;
-/// Levels at or below this are `bluetoothd`'s stale cached call volume.
-const STALE_CALL_VOLUME: f32 = 0.06;
-/// A level within this of the target counts as the target.
-const VOLUME_TOLERANCE: f32 = 0.01;
-/// Left and right further apart than this count as skewed by a transition...
-const BALANCE_DRIFT: f32 = 0.005;
-/// ...unless they were already this far apart before it (the user's balance).
-const BALANCE_CENTRED: f32 = 0.015;
 
 /// One volume control on the headset's output.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -85,6 +89,7 @@ pub(crate) trait Hardware: Send + Sync + 'static {
     /// Stereo HFP is supported, turned on, and `btfo` can be set.
     fn supports_stereo_hfp(&self, device: u32) -> bool;
     fn profile(&self, device: u32) -> Option<u32>;
+    fn nominal_rate(&self, device: u32) -> Option<f64>;
     fn set_format(&self, device: u32, format: u32) -> bool;
     fn volume(&self, device: u32, control: Control) -> Option<f32>;
     fn volume_settable(&self, device: u32, control: Control) -> bool;
@@ -96,29 +101,44 @@ pub(crate) trait Hardware: Send + Sync + 'static {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     pub(crate) poll: Duration,
-    /// After `btfo` 1, how long to wait for `tsco` before opening anyway.
+    /// After `btfo` 1, how long the open waits for `tsco` (its whole budget).
     pub(crate) sco_wait: Duration,
     /// After `tsco`, before the input stream starts.
     pub(crate) after_sco: Duration,
+    /// How long a restored volume may take to read back.
+    pub(crate) restore_wait: Duration,
+    /// How much longer a slow `tsco` is watched for, to restore the volume.
+    pub(crate) late_sco_wait: Duration,
     /// After Hex's stream stops, how long to wait for the input to go idle.
     pub(crate) input_idle_wait: Duration,
     pub(crate) after_input_idle: Duration,
     /// After `btfo` 0, how long to wait for `tacl`.
     pub(crate) a2dp_wait: Duration,
+    /// How often, and for how long, a switch back that did not happen is
+    /// tried again.
+    pub(crate) retry_interval: Duration,
+    pub(crate) retry_for: Duration,
+    /// How long quitting waits for a switch in progress.
+    pub(crate) close_wait: Duration,
     /// When, after `tsco`, the restored volume is checked again.
     pub(crate) reasserts: [Duration; 3],
-    /// Any change this soon after `tsco` is `bluetoothd`, never the user.
+    /// A louder level this soon after `tsco` is `bluetoothd`, never the user.
     pub(crate) spike_window: Duration,
 }
 
 impl Timing {
-    const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         poll: Duration::from_millis(20),
         sco_wait: Duration::from_millis(1500),
         after_sco: Duration::from_millis(60),
+        restore_wait: Duration::from_millis(200),
+        late_sco_wait: Duration::from_secs(3),
         input_idle_wait: Duration::from_millis(300),
         after_input_idle: Duration::from_millis(60),
         a2dp_wait: Duration::from_millis(1000),
+        retry_interval: Duration::from_secs(1),
+        retry_for: Duration::from_secs(30 * 60),
+        close_wait: Duration::from_secs(2),
         reasserts: [
             Duration::from_millis(250),
             Duration::from_millis(600),
@@ -128,16 +148,32 @@ impl Timing {
     };
 }
 
-/// The headset Hex switched to Stereo HFP and has not switched back.
+/// Where Hex's switch of a headset stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    /// At least one Hex stream holds it in Stereo HFP.
+    Held,
+    /// Hex's last stream closed; waiting to send `btfo` 0.
+    Releasing,
+    /// `btfo` 0 was sent; waiting for `tacl`.
+    Sent,
+    /// The switch back did not happen yet (the microphone was busy, or the
+    /// plug-in ignored it); retried until `tacl` or the headset is gone.
+    Pending,
+}
+
+/// The headset Hex switched to Stereo HFP and has not seen return to A2DP.
 #[derive(Debug)]
 struct Engaged {
     serial: u64,
     output: u32,
     input: u32,
-    /// Hex streams open on it; the last one to close switches back.
+    /// Hex streams open on it.
     holds: usize,
-    /// Its A2DP volume before the switch.
-    saved: Option<f32>,
+    phase: Phase,
+    /// Bumped by each release attempt and by a reopen taking it back, so a
+    /// superseded attempt stops.
+    ticket: u64,
     /// Whether left and right were level before the switch.
     centred: bool,
 }
@@ -146,13 +182,41 @@ struct Engaged {
 struct State {
     engaged: Option<Engaged>,
     serial: u64,
+    /// Quitting: no new switch is admitted.
+    closed: bool,
+}
+
+/// How one release attempt ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Attempt {
+    /// Back in A2DP, or the headset is gone.
+    Done,
+    /// Still to do; tried again later.
+    Pending,
+    /// A reopen or quit took the record over.
+    Superseded,
+}
+
+/// What an open finds of an earlier switch.
+enum Reuse {
+    Hold(u64),
+    Fallback,
+    Fresh,
+}
+
+fn fallback(output: u32, reason: &'static str) {
+    tracing::info!(
+        output,
+        reason,
+        "stereo hfp: opening the microphone in call audio"
+    );
 }
 
 pub(crate) struct Engine<H: Hardware> {
     hardware: H,
     timing: Timing,
-    /// Releases and volume re-asserts run on their own threads (tests run
-    /// them inline).
+    /// Releases, retries, and volume re-asserts run on their own threads
+    /// (tests run them inline and drive retries by hand).
     background: bool,
     state: Mutex<State>,
 }
@@ -160,15 +224,26 @@ pub(crate) struct Engine<H: Hardware> {
 /// Keeps a switched headset in Stereo HFP while one Hex stream uses it;
 /// dropping it (after the stream stopped) lets the last one switch back.
 pub(crate) struct EngineHold<H: Hardware> {
-    engine: Arc<Engine<H>>,
+    engine: Option<Arc<Engine<H>>>,
     serial: u64,
+}
+
+impl<H: Hardware> EngineHold<H> {
+    /// Switches back on this thread, before the caller opens anything.
+    fn release_now(mut self) {
+        if let Some(engine) = self.engine.take() {
+            engine.release(self.serial);
+        }
+    }
 }
 
 impl<H: Hardware> Drop for EngineHold<H> {
     fn drop(&mut self) {
-        let engine = Arc::clone(&self.engine);
+        let Some(engine) = self.engine.take() else {
+            return;
+        };
         let serial = self.serial;
-        engine.clone().run("hex-stereo-hfp-release", move || {
+        Arc::clone(&engine).run("hex-stereo-hfp-release", move || {
             engine.release(serial);
         });
     }
@@ -203,53 +278,65 @@ impl<H: Hardware> Engine<H> {
         }
     }
 
+    fn hold(self: &Arc<Self>, serial: u64) -> EngineHold<H> {
+        EngineHold {
+            engine: Some(Arc::clone(self)),
+            serial,
+        }
+    }
+
     /// Switches the headset whose input has `input_uid` to Stereo HFP when it
     /// can, before its input stream opens; `None` leaves the open as it was.
-    pub(crate) fn engage(self: &Arc<Self>, input_uid: &str) -> Option<EngineHold<H>> {
+    /// Stops before switching once `cancelled`, and admits nothing once
+    /// [`Self::close`] ran.
+    pub(crate) fn engage(
+        self: &Arc<Self>,
+        input_uid: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<EngineHold<H>> {
         let hardware = &self.hardware;
         let (input, output) = paired_output(hardware, input_uid)?;
         if !hardware.supports_stereo_hfp(output) {
+            fallback(output, "the headset does not offer Stereo HFP");
             return None;
         }
         let mut state = self.lock();
-        if let Some(engaged) = state.engaged.as_mut() {
-            if engaged.output != output {
-                tracing::info!(
-                    output,
-                    "stereo hfp: another headset is switched; opening in call audio"
-                );
-                return None;
-            }
-            if hardware.profile(output) == Some(SCO) {
-                engaged.holds += 1;
-                return Some(self.hold(engaged.serial));
-            }
-            // The headset left Stereo HFP without Hex switching it back (it
-            // reconnected): earlier holds no longer own it.
-            state.engaged = None;
+        if state.closed || cancelled() {
+            return None;
+        }
+        match self.reuse(&mut state, output) {
+            Reuse::Hold(serial) => return Some(self.hold(serial)),
+            Reuse::Fallback => return None,
+            Reuse::Fresh => {}
         }
         match hardware.profile(output) {
             Some(A2DP) => {}
             Some(SCO) => {
-                tracing::info!(
+                fallback(
                     output,
-                    "stereo hfp: the headset is already in call audio (another app's microphone)"
+                    "the headset is already in a call (another app's microphone)",
                 );
                 return None;
             }
-            _ => return None,
+            _ => {
+                fallback(output, "the headset is not in A2DP");
+                return None;
+            }
         }
         if hardware.is_running_somewhere(output) {
-            tracing::info!(
+            fallback(
                 output,
-                "stereo hfp: audio is playing on the headset, which would only reach 24 kHz; opening in call audio"
+                "audio is playing on the headset; switching now would only reach 24 kHz",
             );
             return None;
         }
-        let saved = stable_volume(hardware, output).filter(|&level| level >= MIN_RESTORABLE_VOLUME);
+        let Some(target) = stable_volume(hardware, output) else {
+            fallback(output, "the headset's volume cannot be read to restore it");
+            return None;
+        };
         let centred = balance_centred(hardware, output);
         if !hardware.set_format(output, FORMAT_STEREO_HFP) {
-            tracing::warn!(output, "stereo hfp: the headset refused the switch");
+            fallback(output, "the headset refused the switch");
             return None;
         }
         state.serial += 1;
@@ -259,71 +346,161 @@ impl<H: Hardware> Engine<H> {
             output,
             input,
             holds: 1,
-            saved,
+            phase: Phase::Held,
+            ticket: 0,
             centred,
         });
-        let reached = poll(self.timing.poll, self.timing.sco_wait, || {
-            hardware.profile(output) == Some(SCO)
+        let hold = self.hold(serial);
+        let in_sco = || hardware.profile(output) == Some(SCO);
+        poll(self.timing.poll, self.timing.sco_wait, || {
+            cancelled() || in_sco()
         });
-        let restore = match (reached, saved) {
-            (false, _) => {
-                tracing::warn!(
-                    output,
-                    "stereo hfp: the headset did not report stereo hands-free audio in time"
-                );
-                None
-            }
-            (true, Some(target)) => Some(self.first_restore(output, target)),
-            (true, None) => None,
+        if cancelled() {
+            // Nothing opens the microphone, so the switch back is accepted.
+            drop(state);
+            drop(hold);
+            return None;
+        }
+        if !in_sco() {
+            tracing::info!(
+                output,
+                "stereo hfp: the headset has not reported stereo hands-free audio yet; its volume is restored when it does"
+            );
+            drop(state);
+            self.spawn_settle(output, serial, target, None);
+            return Some(hold);
+        }
+        let Some(restore) = self.first_restore(output, target) else {
+            tracing::warn!(
+                output,
+                "stereo hfp: could not restore the headset's volume after the switch; switching back"
+            );
+            drop(state);
+            hold.release_now();
+            return None;
         };
-        if reached {
-            tracing::info!(output, "stereo hfp: switched the headset to 48 kHz stereo");
-            std::thread::sleep(self.timing.after_sco);
-        }
+        std::thread::sleep(self.timing.after_sco);
+        log_quality(output, quality(hardware.nominal_rate(output)));
         drop(state);
-        if let Some(restore) = restore {
-            let engine = Arc::clone(self);
-            Arc::clone(self).run("hex-stereo-hfp-volume", move || {
-                engine.reassert(output, serial, restore);
-            });
-        }
-        Some(self.hold(serial))
+        self.spawn_settle(output, serial, target, Some(restore));
+        Some(hold)
     }
 
-    fn hold(self: &Arc<Self>, serial: u64) -> EngineHold<H> {
-        EngineHold {
-            engine: Arc::clone(self),
-            serial,
+    /// An open on a headset Hex already switched: shares a held switch, takes
+    /// back one waiting to switch back, and falls back while `btfo` 0 is in
+    /// flight rather than waiting for it.
+    fn reuse(&self, state: &mut State, output: u32) -> Reuse {
+        let Some(engaged) = state.engaged.as_mut() else {
+            return Reuse::Fresh;
+        };
+        if engaged.output != output {
+            fallback(output, "Hex has another headset switched");
+            return Reuse::Fallback;
+        }
+        let profile = self.hardware.profile(output);
+        match (engaged.phase, profile) {
+            (Phase::Sent, _) => {
+                fallback(output, "the headset is still switching back to A2DP");
+                Reuse::Fallback
+            }
+            (_, Some(SCO)) => {
+                engaged.holds += 1;
+                if engaged.phase != Phase::Held {
+                    engaged.phase = Phase::Held;
+                    engaged.ticket += 1;
+                }
+                Reuse::Hold(engaged.serial)
+            }
+            // It left Stereo HFP without Hex (it reconnected): earlier holds
+            // no longer own it.
+            _ => {
+                state.engaged = None;
+                Reuse::Fresh
+            }
         }
     }
 
     /// At `tsco`: whatever the output shows is `bluetoothd`'s cached call
-    /// volume, so the A2DP level goes back now.
-    fn first_restore(&self, output: u32, target: f32) -> IdleRestore {
-        let levels = channel_levels(&self.hardware, output);
-        let restore = IdleRestore::new(target, &levels, Instant::now());
-        if !restore.stale.is_empty() {
-            set_output_volume(&self.hardware, output, target, SCO);
+    /// volume, so the A2DP level goes back now. `None` when it cannot be
+    /// read or written.
+    fn first_restore(&self, output: u32, target: f32) -> Option<IdleRestore> {
+        let hardware = &self.hardware;
+        let levels = channel_levels(hardware, output);
+        if levels.is_empty() {
+            return None;
         }
-        restore
+        let restore = IdleRestore::new(target, &levels, Instant::now());
+        if restore.stale.is_empty() {
+            return Some(restore);
+        }
+        let written = set_output_volume(hardware, output, target, SCO)
+            && poll(self.timing.poll, self.timing.restore_wait, || {
+                restore.reached(&channel_levels(hardware, output))
+            });
+        written.then_some(restore)
     }
 
-    /// Re-asserts the restored volume through `bluetoothd`'s settle window,
-    /// stopping once the user changes it or the switch is released.
-    fn reassert(&self, output: u32, serial: u64, mut restore: IdleRestore) {
+    fn spawn_settle(
+        self: &Arc<Self>,
+        output: u32,
+        serial: u64,
+        target: f32,
+        restore: Option<IdleRestore>,
+    ) {
+        let engine = Arc::clone(self);
+        Arc::clone(self).run("hex-stereo-hfp-volume", move || {
+            engine.settle(output, serial, target, restore);
+        });
+    }
+
+    fn held(&self, state: &State, serial: u64) -> bool {
+        state
+            .engaged
+            .as_ref()
+            .is_some_and(|engaged| engaged.serial == serial && engaged.phase == Phase::Held)
+    }
+
+    /// Restores the volume of a late `tsco`, then lowers any louder level
+    /// `bluetoothd` pushes through its settle window, stopping once someone
+    /// else changes it or the switch is released.
+    fn settle(&self, output: u32, serial: u64, target: f32, restore: Option<IdleRestore>) {
+        let hardware = &self.hardware;
+        let mut restore = match restore {
+            Some(restore) => restore,
+            None => {
+                poll(self.timing.poll, self.timing.late_sco_wait, || {
+                    !self.held(&self.lock(), serial) || hardware.profile(output) == Some(SCO)
+                });
+                let state = self.lock();
+                if !self.held(&state, serial) || hardware.profile(output) != Some(SCO) {
+                    return;
+                }
+                match self.first_restore(output, target) {
+                    Some(restore) => {
+                        log_quality(output, quality(hardware.nominal_rate(output)));
+                        restore
+                    }
+                    None => {
+                        tracing::warn!(
+                            output,
+                            "stereo hfp: could not restore the headset's volume after a late switch"
+                        );
+                        return;
+                    }
+                }
+            }
+        };
         for delay in self.timing.reasserts {
             let due = restore.applied_at + delay;
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
             let state = self.lock();
-            if state.engaged.as_ref().map(|engaged| engaged.serial) != Some(serial)
-                || self.hardware.profile(output) != Some(SCO)
-            {
+            if !self.held(&state, serial) || hardware.profile(output) != Some(SCO) {
                 return;
             }
-            let levels = channel_levels(&self.hardware, output);
+            let levels = channel_levels(hardware, output);
             match restore.observe(&levels, Instant::now(), self.timing.spike_window) {
                 Restore::Write => {
-                    set_output_volume(&self.hardware, output, restore.target, SCO);
+                    set_output_volume(hardware, output, restore.target, SCO);
                 }
                 Restore::Leave => {}
                 Restore::UserTookOver => {
@@ -335,64 +512,187 @@ impl<H: Hardware> Engine<H> {
     }
 
     /// One hold closed: the last one switches the headset back.
-    fn release(&self, serial: u64) {
+    fn release(self: &Arc<Self>, serial: u64) {
+        let ticket = {
+            let mut state = self.lock();
+            let Some(engaged) = state
+                .engaged
+                .as_mut()
+                .filter(|engaged| engaged.serial == serial && engaged.holds > 0)
+            else {
+                return;
+            };
+            engaged.holds -= 1;
+            if engaged.holds > 0 {
+                return;
+            }
+            engaged.phase = Phase::Releasing;
+            engaged.ticket += 1;
+            engaged.ticket
+        };
+        if self.attempt_release(serial, ticket) == Attempt::Pending {
+            self.schedule_retry(serial, ticket);
+        }
+    }
+
+    /// The headset of a release attempt that is still current.
+    fn releasing(state: &State, serial: u64, ticket: u64) -> Option<(u32, u32)> {
+        state
+            .engaged
+            .as_ref()
+            .filter(|engaged| {
+                engaged.serial == serial
+                    && engaged.ticket == ticket
+                    && engaged.holds == 0
+                    && engaged.phase != Phase::Held
+            })
+            .map(|engaged| (engaged.output, engaged.input))
+    }
+
+    /// Sends `btfo` 0 once the input is idle and keeps the record until the
+    /// headset reports A2DP or is gone. The lock is let go while waiting, so
+    /// a reopen can take the switch back over.
+    fn attempt_release(&self, serial: u64, ticket: u64) -> Attempt {
+        let hardware = &self.hardware;
+        let Some((output, input)) = Self::releasing(&self.lock(), serial, ticket) else {
+            return Attempt::Superseded;
+        };
+        let idle = poll(self.timing.poll, self.timing.input_idle_wait, || {
+            !hardware.is_running_somewhere(input)
+        });
+        if idle {
+            std::thread::sleep(self.timing.after_input_idle);
+        }
         let mut state = self.lock();
-        let Some(engaged) = state.engaged.as_mut().filter(|e| e.serial == serial) else {
+        if Self::releasing(&state, serial, ticket).is_none() {
+            return Attempt::Superseded;
+        }
+        // `btfo` 0 goes out even when the headset reads A2DP: a switch to
+        // Stereo HFP may still be on its way.
+        if !hardware.is_alive(output) {
+            self.finish(&mut state);
+            return Attempt::Done;
+        }
+        let engaged = state.engaged.as_mut().expect("checked above");
+        if !idle {
+            engaged.phase = Phase::Pending;
+            tracing::info!(
+                output,
+                "stereo hfp: the microphone is still in use (another app?); switching back once it is free"
+            );
+            return Attempt::Pending;
+        }
+        if !hardware.set_format(output, FORMAT_A2DP) {
+            engaged.phase = Phase::Pending;
+            tracing::warn!(
+                output,
+                "stereo hfp: the headset refused the switch back; retrying"
+            );
+            return Attempt::Pending;
+        }
+        engaged.phase = Phase::Sent;
+        drop(state);
+        let back = poll(self.timing.poll, self.timing.a2dp_wait, || {
+            !hardware.is_alive(output) || hardware.profile(output) == Some(A2DP)
+        });
+        let mut state = self.lock();
+        if Self::releasing(&state, serial, ticket).is_none() {
+            return Attempt::Superseded;
+        }
+        if back {
+            self.finish(&mut state);
+            return Attempt::Done;
+        }
+        if let Some(engaged) = state.engaged.as_mut() {
+            engaged.phase = Phase::Pending;
+        }
+        tracing::warn!(
+            output,
+            "stereo hfp: the headset did not return to A2DP in time; retrying"
+        );
+        Attempt::Pending
+    }
+
+    /// The headset is back in A2DP or gone: forget it, re-centring a balance
+    /// the switch skewed.
+    fn finish(&self, state: &mut State) {
+        let Some(engaged) = state.engaged.take() else {
             return;
         };
-        engaged.holds = engaged.holds.saturating_sub(1);
-        if engaged.holds > 0 {
-            return;
-        }
-        if let Some(engaged) = state.engaged.take() {
-            self.switch_back(&engaged, true);
-        }
-    }
-
-    /// Switches back whatever is switched, without waiting for A2DP (quit).
-    pub(crate) fn release_all(&self) {
-        let mut state = self.lock();
-        if let Some(engaged) = state.engaged.take() {
-            self.switch_back(&engaged, false);
-        }
-    }
-
-    fn switch_back(&self, engaged: &Engaged, wait_for_a2dp: bool) {
         let hardware = &self.hardware;
         let output = engaged.output;
         if !hardware.is_alive(output) {
             return;
         }
-        // The plug-in ignores `btfo` 0 while the input still runs.
-        let idle = poll(self.timing.poll, self.timing.input_idle_wait, || {
-            !hardware.is_running_somewhere(engaged.input)
-        });
-        if !idle {
-            tracing::info!(
-                output,
-                "stereo hfp: the microphone is still in use (another app?); the switch back may be ignored"
-            );
+        tracing::info!(output, "stereo hfp: the headset is back in A2DP");
+        if engaged.centred && hardware.profile(output) == Some(A2DP) {
+            rebalance(hardware, output, A2DP);
         }
-        std::thread::sleep(self.timing.after_input_idle);
-        if !hardware.set_format(output, FORMAT_A2DP) {
-            tracing::warn!(output, "stereo hfp: the headset refused the switch back");
-        }
-        if !wait_for_a2dp {
+    }
+
+    fn schedule_retry(self: &Arc<Self>, serial: u64, ticket: u64) {
+        if !self.background {
             return;
         }
-        let back = poll(self.timing.poll, self.timing.a2dp_wait, || {
-            !hardware.is_alive(output) || hardware.profile(output) == Some(A2DP)
+        let engine = Arc::clone(self);
+        Arc::clone(self).run("hex-stereo-hfp-retry", move || {
+            let give_up = Instant::now() + engine.timing.retry_for;
+            while Instant::now() < give_up {
+                std::thread::sleep(engine.timing.retry_interval);
+                if engine.attempt_release(serial, ticket) != Attempt::Pending {
+                    return;
+                }
+            }
+            let mut state = engine.lock();
+            if let Some((output, _)) = Self::releasing(&state, serial, ticket) {
+                tracing::warn!(output, "stereo hfp: gave up switching the headset back");
+                state.engaged = None;
+            }
         });
-        if !back || !hardware.is_alive(output) {
+    }
+
+    /// One more try at a pending switch back (the retry thread's step).
+    #[cfg(test)]
+    pub(crate) fn retry_pending(&self) -> Attempt {
+        let current = self.lock().engaged.as_ref().map(|e| (e.serial, e.ticket));
+        match current {
+            Some((serial, ticket)) => self.attempt_release(serial, ticket),
+            None => Attempt::Superseded,
+        }
+    }
+
+    /// Quitting: admits no new switch, then switches back whatever Hex
+    /// switched and waits for A2DP. Waits at most `close_wait` for a switch
+    /// in progress.
+    pub(crate) fn close(&self) {
+        let give_up = Instant::now() + self.timing.close_wait;
+        let mut state = loop {
+            match self.state.try_lock() {
+                Ok(state) => break state,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < give_up => {
+                    std::thread::sleep(self.timing.poll);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    tracing::warn!("stereo hfp: a switch was still in progress at quit");
+                    return;
+                }
+            }
+        };
+        state.closed = true;
+        let Some(engaged) = state.engaged.as_mut() else {
+            return;
+        };
+        engaged.holds = 0;
+        engaged.phase = Phase::Releasing;
+        engaged.ticket += 1;
+        let (serial, ticket, output) = (engaged.serial, engaged.ticket, engaged.output);
+        drop(state);
+        if self.attempt_release(serial, ticket) == Attempt::Pending {
             tracing::warn!(
                 output,
-                "stereo hfp: the headset did not return to A2DP in time"
+                "stereo hfp: the headset could not be switched back before quitting"
             );
-            return;
-        }
-        tracing::info!(output, "stereo hfp: switched the headset back to A2DP");
-        if engaged.centred {
-            rebalance(hardware, output, engaged.saved, A2DP);
         }
     }
 }
@@ -405,28 +705,6 @@ fn take_and_run(work: &Mutex<Option<impl FnOnce()>>) {
     if let Some(work) = work {
         work();
     }
-}
-
-/// The headset's output device for the input `input_uid` names: a related
-/// Bluetooth device with output streams, the `:output` twin of an `…:input`
-/// UID, or the input device itself when it also has output streams.
-fn paired_output(hardware: &impl Hardware, input_uid: &str) -> Option<(u32, u32)> {
-    let input = hardware.device_for_uid(input_uid)?;
-    let related = hardware.related_devices(input).into_iter().find(|&device| {
-        device != 0
-            && device != input
-            && hardware.is_bluetooth(device)
-            && hardware.has_output(device)
-    });
-    let twin = || {
-        input_uid
-            .strip_suffix(":input")
-            .and_then(|base| hardware.device_for_uid(&format!("{base}:output")))
-            .filter(|&device| device != 0 && hardware.has_output(device))
-    };
-    let unified = || hardware.has_output(input).then_some(input);
-    let output = related.or_else(twin).or_else(unified)?;
-    Some((input, output))
 }
 
 fn poll(interval: Duration, timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -442,167 +720,39 @@ fn poll(interval: Duration, timeout: Duration, mut done: impl FnMut() -> bool) -
     }
 }
 
-/// The output's level: its virtual main volume, else the mean of left and
-/// right.
-fn stable_volume(hardware: &impl Hardware, output: u32) -> Option<f32> {
-    hardware.volume(output, Control::VirtualMain).or_else(|| {
-        let left = hardware.volume(output, Control::Left)?;
-        let right = hardware.volume(output, Control::Right)?;
-        Some((left + right) * 0.5)
-    })
-}
-
-/// Every readable level, so a lopsided push is caught too.
-fn channel_levels(hardware: &impl Hardware, output: u32) -> Vec<f32> {
-    [Control::VirtualMain, Control::Left, Control::Right]
-        .into_iter()
-        .filter_map(|control| hardware.volume(output, control))
-        .collect()
-}
-
-fn balance_centred(hardware: &impl Hardware, output: u32) -> bool {
-    match (
-        hardware.volume(output, Control::Left),
-        hardware.volume(output, Control::Right),
-    ) {
-        (Some(left), Some(right)) => (left - right).abs() <= BALANCE_CENTRED,
-        _ => true,
-    }
-}
-
-/// Writes `volume` while the headset is in `profile`: the main channel when it
-/// can be set, else left and right explicitly (so they end up equal, rolling
-/// left back if right fails), else the virtual main volume.
-fn set_output_volume(hardware: &impl Hardware, output: u32, volume: f32, profile: u32) -> bool {
-    let volume = volume.clamp(0.0, 1.0);
-    let in_profile = || hardware.profile(output) == Some(profile);
-    if hardware.volume_settable(output, Control::Main) {
-        return in_profile() && hardware.set_volume(output, Control::Main, volume);
-    }
-    if hardware.volume_settable(output, Control::Left)
-        && hardware.volume_settable(output, Control::Right)
-    {
-        let (Some(prior_left), Some(_)) = (
-            hardware.volume(output, Control::Left),
-            hardware.volume(output, Control::Right),
-        ) else {
-            return false;
-        };
-        if !in_profile() || !hardware.set_volume(output, Control::Left, volume) {
-            return false;
-        }
-        if in_profile() && hardware.set_volume(output, Control::Right, volume) {
-            return true;
-        }
-        if in_profile() {
-            hardware.set_volume(output, Control::Left, prior_left);
-        }
-        return false;
-    }
-    in_profile() && hardware.set_volume(output, Control::VirtualMain, volume)
-}
-
-/// Re-centres left and right when a transition skewed them.
-fn rebalance(hardware: &impl Hardware, output: u32, preferred: Option<f32>, profile: u32) -> bool {
-    let (Some(left), Some(right)) = (
-        hardware.volume(output, Control::Left),
-        hardware.volume(output, Control::Right),
-    ) else {
-        return false;
-    };
-    if (left - right).abs() <= BALANCE_DRIFT {
-        return false;
-    }
-    let target = preferred.unwrap_or(left.max(right));
-    tracing::info!(output, "stereo hfp: re-centring the headset's balance");
-    set_output_volume(hardware, output, target, profile)
-}
-
-/// What a re-assert does with the levels it reads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Restore {
-    /// Off target from `bluetoothd`: write the target again.
-    Write,
-    /// On target.
-    Leave,
-    /// Off target from the user: stop re-asserting.
-    UserTookOver,
-}
-
-/// Restoring the A2DP volume onto the hands-free link after an idle switch.
-#[derive(Debug)]
-struct IdleRestore {
-    target: f32,
-    /// When `tsco` was first seen and the target written.
-    applied_at: Instant,
-    /// Levels `bluetoothd` pushed; seeing one again is `bluetoothd`.
-    stale: Vec<f32>,
-}
-
-impl IdleRestore {
-    fn new(target: f32, levels: &[f32], now: Instant) -> Self {
-        Self {
-            target,
-            applied_at: now,
-            stale: off_target(levels, target),
-        }
-    }
-
-    fn observe(&mut self, levels: &[f32], now: Instant, spike_window: Duration) -> Restore {
-        let off = off_target(levels, self.target);
-        if off.is_empty() {
-            return Restore::Leave;
-        }
-        if now.saturating_duration_since(self.applied_at) <= spike_window {
-            self.stale.extend(off);
-            return Restore::Write;
-        }
-        let pushed = off.iter().all(|&level| {
-            level <= STALE_CALL_VOLUME
-                || self
-                    .stale
-                    .iter()
-                    .any(|&stale| (stale - level).abs() <= VOLUME_TOLERANCE)
-        });
-        if pushed {
-            Restore::Write
-        } else {
-            Restore::UserTookOver
-        }
-    }
-}
-
-fn off_target(levels: &[f32], target: f32) -> Vec<f32> {
-    levels
-        .iter()
-        .copied()
-        .filter(|level| (level - target).abs() > VOLUME_TOLERANCE)
-        .collect()
-}
-
 /// The switch for the real headset.
 pub(crate) type Hold = EngineHold<core_audio::CoreAudio>;
 
 static ENGINE: OnceLock<Arc<Engine<core_audio::CoreAudio>>> = OnceLock::new();
 
+fn engine() -> &'static Arc<Engine<core_audio::CoreAudio>> {
+    ENGINE.get_or_init(|| Arc::new(Engine::new(core_audio::CoreAudio, Timing::DEFAULT, true)))
+}
+
 /// Labs › Keep AirPods in stereo: switches the headset behind the input
 /// `input_uid` to Stereo HFP before Hex's stream on it opens, when the lab is
 /// on, macOS is 26 or later, and the headset supports it. Blocks for up to
-/// the plug-in's switch (about a second), so it runs on the opener thread.
-pub(crate) fn engage(input_uid: &str) -> Option<Hold> {
-    if !crate::labs::airpods_stereo_hfp() || !core_audio::system_supported() {
+/// the plug-in's switch (about a second), so it runs on the opener thread;
+/// stops before switching once `cancelled` is set.
+pub(crate) fn engage(input_uid: &str, cancelled: Option<&AtomicBool>) -> Option<Hold> {
+    if !crate::labs::airpods_stereo_hfp() {
         return None;
     }
-    ENGINE
-        .get_or_init(|| Arc::new(Engine::new(core_audio::CoreAudio, Timing::DEFAULT, true)))
-        .engage(input_uid)
+    if !core_audio::system_supported() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!("stereo hfp: needs macOS 26 or later; opening in call audio");
+        }
+        return None;
+    }
+    let cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+    engine().engage(input_uid, &cancelled)
 }
 
-/// On quit: switches a switched headset back before the process ends.
+/// On quit (both the drain and its deadline): admits no new switch and
+/// switches a switched headset back before the process ends.
 pub(crate) fn release_on_exit() {
-    if let Some(engine) = ENGINE.get() {
-        engine.release_all();
-    }
+    engine().close();
 }
 
 #[cfg(test)]

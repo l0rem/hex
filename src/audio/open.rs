@@ -3,6 +3,8 @@
 //! Microphone, a lid-closed built-in microphone, or a Bluetooth headset from
 //! recording the wrong input.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
@@ -45,6 +47,10 @@ pub(super) struct OpenRequest {
     /// (dictation listener only; meetings keep computer/ALSA streams).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) allow_direct_airpods: bool,
+    /// Set once nobody waits for this open any more (dictation's pending
+    /// open was cancelled or replaced): the open stops before switching a
+    /// headset (Labs › Keep AirPods in stereo) or starting the microphone.
+    pub(super) cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl OpenRequest {
@@ -364,6 +370,7 @@ pub(super) fn open_configured_input(request: &OpenRequest) -> Result<Opened> {
             request.renegotiate_rate,
             request.voice_processing,
             request.voice_processing_fallback,
+            request.cancelled.as_deref(),
         )?;
         input.selection = plan.selection;
         // The ALSA default cannot name another PipeWire source, so Linux
@@ -485,6 +492,7 @@ pub fn open_named_input(device: &str) -> Result<AudioInput> {
         voice_processing: false,
         voice_processing_fallback: false,
         allow_direct_airpods: false,
+        cancelled: None,
     })?;
     match opened {
         Opened::Input(input) if input.device_name == device => Ok(*input),
@@ -512,6 +520,7 @@ pub fn open_dictation_input(selected_device: Option<&str>) -> Result<AudioInput>
         voice_processing: false,
         voice_processing_fallback: false,
         allow_direct_airpods: false,
+        cancelled: None,
     })? {
         Opened::Input(input) => Ok(*input),
         Opened::Unchanged { .. } => Err(eyre!("nothing was open to keep")),
@@ -540,6 +549,7 @@ pub fn open_meeting_input(
         voice_processing: false,
         voice_processing_fallback: false,
         allow_direct_airpods: false,
+        cancelled: None,
     })
 }
 

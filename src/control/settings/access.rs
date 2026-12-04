@@ -99,6 +99,7 @@ mod tests {
             "meetings" | "keyboard_model_switching" => true,
             "fun" => os != Os::Windows,
             "typed_text" | "airpods_direct_capture" => os == Os::Linux,
+            "airpods_stereo_hfp" => os == Os::Macos,
             "app_model_switching" => os != Os::Linux,
             "listener_control" => os != Os::Macos,
             "share_shortcut" => os == Os::Windows,

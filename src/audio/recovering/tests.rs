@@ -520,6 +520,7 @@ fn failed_startup_retry_keeps_backoff_without_an_open_stream() {
     input.replacement = Some(PendingReplacement {
         receiver,
         voice_isolation_skipped: false,
+        cancelled: None,
     });
     sender.send((3, Err("device unavailable".into()))).unwrap();
 
@@ -567,6 +568,7 @@ fn only_the_listeners_current_input_feeds_hex_microphone() {
     input.replacement = Some(PendingReplacement {
         receiver,
         voice_isolation_skipped: false,
+        cancelled: None,
     });
     sender
         .send((3, Ok(Opened::Input(Box::new(replacement)))))
@@ -590,6 +592,7 @@ fn startup_retry_recovers_metadata_and_audio_without_restarting() {
     input.replacement = Some(PendingReplacement {
         receiver,
         voice_isolation_skipped: false,
+        cancelled: None,
     });
     let (opened, samples) = AudioInput::channel_for_test();
     sender
@@ -646,6 +649,7 @@ fn failed_on_demand_open_does_not_retry_while_idle() {
     input.replacement = Some(PendingReplacement {
         receiver,
         voice_isolation_skipped: false,
+        cancelled: None,
     });
     sender.send((3, Err("device unavailable".into()))).unwrap();
 
@@ -711,6 +715,7 @@ fn audio_service_restart_interrupts_stream_and_recovers() {
     input.replacement = Some(PendingReplacement {
         receiver,
         voice_isolation_skipped: false,
+        cancelled: None,
     });
     let (reopened, samples_after) = AudioInput::channel_for_test();
     sender

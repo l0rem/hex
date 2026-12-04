@@ -429,7 +429,7 @@ impl Feature {
                 "Use your AirPods microphone directly over Bluetooth without switching headphones into call-quality audio."
             }
             Self::AirPodsStereoHfp => {
-                "Keep AirPods Pro 2 and later or AirPods 4 in 48 kHz stereo instead of call quality while Hex uses their microphone (macOS 26 or later)."
+                "Keep AirPods Pro 2 and later or AirPods 4 in 48 kHz stereo instead of call quality while Hex uses their microphone. Only switches when nothing is playing and no call uses them, and applies the next time the microphone opens (macOS 26 or later)."
             }
         }
     }

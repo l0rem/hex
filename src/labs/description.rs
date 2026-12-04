@@ -319,7 +319,7 @@ impl Feature {
                 "Capture dictation audio directly from connected AirPods over Bluetooth L2CAP/DoAP on Linux, keeping stereo A2DP playback active, preserving pre-press speech from AirPods hardware memory, and restoring stem media controls after release; off, zero background sockets or threads run (Linux)"
             }
             Self::AirPodsStereoHfp => {
-                "Switch AirPods that support Stereo HFP (AirPods Pro 2 and later, AirPods 4) to 48 kHz stereo hands-free audio instead of 16 or 24 kHz call audio while Hex has their microphone open, only from idle A2DP, restoring the A2DP volume over the cached call volume and switching back to A2DP when Hex's last stream on them closes; a stem press mutes instead of pausing meanwhile (macOS 26 or later)"
+                "Switch AirPods that support Stereo HFP (AirPods Pro 2 and later, AirPods 4) to 48 kHz stereo hands-free audio instead of 16 or 24 kHz call audio while Hex has their microphone open, only from idle A2DP, restoring the A2DP volume over the cached call volume (Hex then only lowers it) and switching back to A2DP when Hex's last stream on them closes, retrying until it happens; audio playing, another app's call, or an unsupported headset opens in call audio as before, with the reason logged; a change applies when the microphone next opens; a stem press mutes instead of pausing meanwhile (macOS 26 or later)"
             }
         }
     }

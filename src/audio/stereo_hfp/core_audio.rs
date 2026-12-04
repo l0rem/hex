@@ -10,11 +10,12 @@ use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectHasProperty,
     AudioObjectID, AudioObjectIsPropertySettable, AudioObjectPropertyAddress,
     AudioObjectSetPropertyData, kAudioDevicePropertyDeviceIsAlive,
-    kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioDevicePropertyRelatedDevices,
-    kAudioDevicePropertyStreams, kAudioDevicePropertyTransportType,
-    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
-    kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyRelatedDevices, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth,
+    kAudioDeviceTransportTypeBluetoothLE, kAudioHardwarePropertyTranslateUIDToDevice,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
 use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
 
@@ -237,6 +238,11 @@ impl Hardware for CoreAudio {
 
     fn profile(&self, device: u32) -> Option<u32> {
         read::<u32>(device, global(CURRENT_PROFILE), None)
+    }
+
+    fn nominal_rate(&self, device: u32) -> Option<f64> {
+        read::<f64>(device, global(kAudioDevicePropertyNominalSampleRate), None)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
     }
 
     fn set_format(&self, device: u32, format: u32) -> bool {

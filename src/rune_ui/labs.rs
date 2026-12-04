@@ -944,8 +944,10 @@ fn rows(ui: &Ui) -> Vec<Row> {
     // Bluetooth dictation microphone warm across dictations.
     if caps.os == super::platform::Os::Macos {
         rows.push(row(Feature::KeepBluetoothMicWarm, Some(&MIC)));
-        rows.push(row(Feature::AirPodsStereoHfp, Some(&MIC)));
         rows.push(row(Feature::VoiceIsolation, Some(&MIC)));
+    }
+    if caps.airpods_stereo_hfp {
+        rows.push(row(Feature::AirPodsStereoHfp, Some(&MIC)));
     }
     if caps.airpods_direct_capture {
         rows.push(row(Feature::AirPodsDirectCapture, Some(&MIC)));

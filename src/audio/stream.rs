@@ -229,6 +229,7 @@ impl AudioInput {
             voice_processing: false,
             voice_processing_fallback: false,
             allow_direct_airpods: false,
+            cancelled: None,
         })? {
             Opened::Input(input) => Ok(*input),
             Opened::Unchanged { .. } => unreachable!("nothing to keep"),
@@ -251,6 +252,7 @@ impl AudioInput {
             false,
             false,
             false,
+            None,
         )
     }
 
@@ -270,6 +272,7 @@ impl AudioInput {
         renegotiate_rate: bool,
         voice_processing: bool,
         voice_processing_fallback: bool,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         watch_input_devices();
@@ -280,8 +283,19 @@ impl AudioInput {
         // input starts; any other open goes as without the lab.
         #[cfg(target_os = "macos")]
         let stereo_hfp = (transport == super::transport::Transport::Bluetooth)
-            .then(|| uid.as_deref().and_then(super::stereo_hfp::engage))
+            .then(|| {
+                uid.as_deref()
+                    .and_then(|uid| super::stereo_hfp::engage(uid, cancelled))
+            })
             .flatten();
+        // Nobody waits for a cancelled open: it stops before the microphone
+        // starts, letting go of any switch above.
+        #[cfg(target_os = "macos")]
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(color_eyre::eyre::eyre!("the microphone open was cancelled"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cancelled;
         // Taken before the stream runs, so CoreAudio's real-time thread reads
         // an initialized clock.
         overloads::start_clock();

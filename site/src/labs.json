@@ -1077,7 +1077,7 @@
       "oses": [
         "macos"
       ],
-      "summary": "Keep AirPods Pro 2 and later or AirPods 4 in 48 kHz stereo instead of call quality while Hex uses their microphone (macOS 26 or later).",
+      "summary": "Keep AirPods Pro 2 and later or AirPods 4 in 48 kHz stereo instead of call quality while Hex uses their microphone. Only switches when nothing is playing and no call uses them, and applies the next time the microphone opens (macOS 26 or later).",
       "title": "Keep AirPods in stereo"
     }
   ]
