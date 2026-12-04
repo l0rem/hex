@@ -125,6 +125,8 @@ pub(super) fn open(path: &Path) -> Result<AudioInput> {
         stall_after: Some(STREAM_STALL_TIMEOUT),
         last_delivery: Mutex::new(Instant::now()),
         reported_period: AtomicBool::new(false),
+        #[cfg(target_os = "macos")]
+        _stereo_hfp: None,
     })
 }
 

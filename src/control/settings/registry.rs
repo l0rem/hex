@@ -449,6 +449,11 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: keep a Bluetooth headset's microphone open between dictations so recording starts right away without Bluetooth profile switching; headset audio quality stays active while open (macOS)",
     ),
     key(
+        "labs.airpods_stereo_hfp",
+        Kind::Bool,
+        "Labs: switch AirPods Pro 2 and later or AirPods 4 to 48 kHz Stereo HFP instead of call audio while Hex uses their microphone, restoring A2DP and the volume afterwards (macOS 26 or later)",
+    ),
+    key(
         "labs.airpods_direct_capture",
         Kind::Bool,
         "Labs: capture dictation audio directly from connected AirPods over Bluetooth L2CAP/DoAP without switching stereo A2DP playback into hands-free call audio (Linux)",

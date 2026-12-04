@@ -144,6 +144,10 @@ fn finish_within(drain: &Drain, deadline: Duration, code: i32) -> ! {
             end_process(code);
         });
     drain.run();
+    // Labs › Keep AirPods in stereo: a headset Hex switched goes back to
+    // A2DP before the process ends, not left in hands-free audio.
+    #[cfg(target_os = "macos")]
+    crate::audio::stereo_hfp::release_on_exit();
     tracing::info!("Hex stopped");
     end_process(code)
 }

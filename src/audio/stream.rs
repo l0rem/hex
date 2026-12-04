@@ -71,6 +71,10 @@ pub struct AudioInput {
     /// Whether this stream's first chunk has reported how often it delivers
     /// audio.
     pub(super) reported_period: AtomicBool,
+    /// Labs › Keep AirPods in stereo: the headset's Stereo HFP switch, let
+    /// go once the stream above has stopped.
+    #[cfg(target_os = "macos")]
+    pub(super) _stereo_hfp: Option<super::stereo_hfp::Hold>,
 }
 
 /// A running stream delivers audio every few milliseconds, even silence. One
@@ -179,6 +183,8 @@ impl AudioInput {
                 stall_after: None,
                 last_delivery: Mutex::new(Instant::now()),
                 reported_period: AtomicBool::new(false),
+                #[cfg(target_os = "macos")]
+                _stereo_hfp: None,
             },
             sender,
         )
@@ -270,6 +276,12 @@ impl AudioInput {
         let transport = super::transport::transport(&device);
         let uid = device.id().ok().map(|id| id.id().to_owned());
         let restart_generation = audio_service_restart_generation();
+        // Labs › Keep AirPods in stereo switches the headset before its
+        // input starts; any other open goes as without the lab.
+        #[cfg(target_os = "macos")]
+        let stereo_hfp = (transport == super::transport::Transport::Bluetooth)
+            .then(|| uid.as_deref().and_then(super::stereo_hfp::engage))
+            .flatten();
         // Taken before the stream runs, so CoreAudio's real-time thread reads
         // an initialized clock.
         overloads::start_clock();
@@ -337,6 +349,8 @@ impl AudioInput {
             stall_after: Some(STREAM_STALL_TIMEOUT),
             last_delivery: Mutex::new(Instant::now()),
             reported_period: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            _stereo_hfp: stereo_hfp,
         })
     }
 

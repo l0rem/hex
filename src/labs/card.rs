@@ -113,6 +113,7 @@ impl Feature {
             Self::MeetAppSpeakerNames => "Google Meet speaker names",
             Self::KeepBluetoothMicWarm => "Keep Bluetooth microphone warm",
             Self::AirPodsDirectCapture => "AirPods direct microphone",
+            Self::AirPodsStereoHfp => "Keep AirPods in stereo",
         }
     }
 
@@ -426,6 +427,9 @@ impl Feature {
             }
             Self::AirPodsDirectCapture => {
                 "Use your AirPods microphone directly over Bluetooth without switching headphones into call-quality audio."
+            }
+            Self::AirPodsStereoHfp => {
+                "Keep AirPods Pro 2 and later or AirPods 4 in 48 kHz stereo instead of call quality while Hex uses their microphone (macOS 26 or later)."
             }
         }
     }

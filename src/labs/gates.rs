@@ -432,6 +432,13 @@ pub fn keep_bluetooth_mic_warm() -> bool {
     feature_on(Feature::KeepBluetoothMicWarm)
 }
 
+/// Switch supported AirPods to 48 kHz Stereo HFP while Hex has their
+/// microphone open (macOS 26 or later; read as each Bluetooth input opens).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn airpods_stereo_hfp() -> bool {
+    feature_on(Feature::AirPodsStereoHfp)
+}
+
 /// Capture dictation audio directly from connected AirPods over Bluetooth
 /// L2CAP/DoAP on Linux without switching stereo A2DP output into hands-free
 /// call audio (Linux; read where `AirPodsService` starts and on each audio

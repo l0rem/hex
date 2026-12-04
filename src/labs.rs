@@ -816,6 +816,25 @@ mod tests {
     }
 
     #[test]
+    fn the_airpods_stereo_hfp_lab_is_a_macos_dictation_lab_off_by_default() {
+        let feature = Feature::AirPodsStereoHfp;
+        assert_eq!(feature.name(), "airpods-stereo-hfp");
+        assert_eq!(feature.settings_key(), "labs.airpods_stereo_hfp");
+        assert_eq!(feature.title(), "Keep AirPods in stereo");
+        assert_eq!(feature.group(), Group::Dictation);
+        assert_eq!(feature.audience(), Audience::Everyone);
+        assert_eq!(feature.oses(), &[Os::Macos]);
+        assert_eq!(feature.added(), 20261204);
+        assert!(!feature.on(&AppSettings::default()));
+        assert_eq!(feature.on_this_os(), cfg!(target_os = "macos"));
+        assert_eq!(Feature::from_name("airpods-stereo-hfp"), Some(feature));
+        assert_eq!(
+            Feature::for_settings_key("labs.airpods_stereo_hfp"),
+            Some(feature)
+        );
+    }
+
+    #[test]
     fn the_meet_app_speaker_names_lab_is_a_windows_meetings_lab_off_by_default() {
         let feature = Feature::MeetAppSpeakerNames;
         assert_eq!(feature.name(), "meet-app-speaker-names");

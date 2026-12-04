@@ -134,6 +134,10 @@ pub struct LabsSettings {
     /// instead of closing it on media playback or after the 20 s burst window;
     /// headset audio stays in call quality while the microphone is open.
     pub keep_bluetooth_mic_warm: bool,
+    /// Switch supported AirPods to 48 kHz Stereo HFP instead of call audio
+    /// while Hex has their microphone open (macOS 26 or later; Labs › Keep
+    /// AirPods in stereo).
+    pub airpods_stereo_hfp: bool,
     /// Capture dictation audio directly from connected AirPods over Bluetooth
     /// L2CAP/DoAP on Linux, keeping stereo A2DP playback active without
     /// switching into hands-free call audio (Linux; Labs › AirPods direct
@@ -581,6 +585,7 @@ impl Default for LabsSettings {
             keep_microphone_open: false,
             keep_microphone_open_seconds: Self::DEFAULT_KEEP_MICROPHONE_OPEN_SECONDS,
             keep_bluetooth_mic_warm: false,
+            airpods_stereo_hfp: false,
             airpods_direct_capture: false,
             keep_on_clipboard: false,
             copy_only: false,

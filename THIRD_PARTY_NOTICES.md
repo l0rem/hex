@@ -1,8 +1,8 @@
 # Third-Party Notices
 
 Hex's own source is covered by the root `LICENSE`. The following notices cover
-vendored icon assets and the speech models Hex downloads under their own
-licences. Dependencies retain their respective upstream licenses.
+vendored icon assets, ported code, and the speech models Hex downloads under
+their own licences. Dependencies retain their respective upstream licenses.
 
 ## Parakeet Ultra
 
@@ -183,6 +183,38 @@ Speaker names is on; it does not ship the weights, and speaker embeddings live
 only in memory for a single meeting.
 
 License: https://www.apache.org/licenses/LICENSE-2.0
+
+## Airband
+
+`src/audio/stereo_hfp.rs` and `src/audio/stereo_hfp/core_audio.rs` (Labs ›
+Keep AirPods in stereo) port the Stereo HFP switch and its volume handling
+from Airband by Kaeden Murphy (commit 889e28c: `BluetoothAudioHardware.swift`,
+`HighStereoTransitionEngine.swift`, `StereoHFPVolumeController.swift`,
+`SystemAudioVolume.swift`), rewritten in Rust.
+
+Upstream: https://tangled.org/kaeden.codes/airband
+
+MIT License
+
+Copyright (c) 2026 Kaeden Murphy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ## Wayland Input Method Protocol
 

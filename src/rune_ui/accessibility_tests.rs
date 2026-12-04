@@ -395,6 +395,21 @@ fn airpods_direct_capture_lab_switch_is_off_by_default_and_flips_through_accessi
 }
 
 #[test]
+fn airpods_stereo_hfp_lab_switch_is_off_by_default_and_flips_through_accessibility() {
+    let mut rt = runtime("mac-labs");
+    assert!(!rt.state.settings.labs.airpods_stereo_hfp);
+    let row = node(&rt, "lab-airpods-stereo-hfp");
+    assert_eq!(row["role"], "switch");
+    assert_eq!(name(&row), "Keep AirPods in stereo");
+    assert!(!states(&row).contains(&"checked"));
+
+    assert!(rt.accessibility_action("lab-airpods-stereo-hfp", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.state.settings.labs.airpods_stereo_hfp);
+    assert!(states(&node(&rt, "lab-airpods-stereo-hfp")).contains(&"checked"));
+}
+
+#[test]
 fn keep_bluetooth_mic_warm_lab_switch_is_off_by_default_and_flips_through_accessibility() {
     let mut rt = runtime("mac-labs");
     assert!(!rt.state.settings.labs.keep_bluetooth_mic_warm);

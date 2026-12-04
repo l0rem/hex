@@ -11,7 +11,10 @@
 //! microphone warm** (`labs.keep_bluetooth_mic_warm`) on, Hex keeps the
 //! Bluetooth input open across dictations so every utterance starts in `<100 ms`
 //! without profile switching or spatial recentering, at the cost of keeping
-//! headset audio quality active while open.
+//! headset audio quality active while open. With **Labs › Keep AirPods in
+//! stereo** (`labs.airpods_stereo_hfp`, macOS 26 or later) on, opening a
+//! supported AirPods input first asks Apple's Bluetooth plug-in for 48 kHz
+//! Stereo HFP instead of call audio (`crate::audio::stereo_hfp`).
 
 #[cfg(test)]
 use std::sync::Arc;
