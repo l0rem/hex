@@ -524,17 +524,40 @@ fn application_names(
     application: &objc2_app_kit::NSRunningApplication,
 ) -> Option<(String, Option<String>)> {
     let name = application.localizedName()?.to_string();
-    let bundle_name = application
-        .bundleURL()
-        .and_then(|url| url.path())
-        .map(|path| {
-            objc2_foundation::NSFileManager::defaultManager()
-                .displayNameAtPath(&path)
-                .to_string()
-        })
+    let finder = finder_name_once(application.processIdentifier(), || {
+        application
+            .bundleURL()
+            .and_then(|url| url.path())
+            .map(|path| {
+                objc2_foundation::NSFileManager::defaultManager()
+                    .displayNameAtPath(&path)
+                    .to_string()
+            })
+    });
+    let bundle_name = finder
         .map(|finder| strip_bundle_extension(&finder).to_owned())
         .filter(|finder| !finder.is_empty() && !application_names_equal(finder, &name));
     Some((name, bundle_name))
+}
+
+/// Finder's name for the front application's bundle, read once while the
+/// same process stays in front. `displayNameAtPath` stats the bundle and
+/// its parent folders; on a Mac with file protections on, macOS's sandbox
+/// can turn those stats of another developer's bundle into Full Disk Access
+/// and App Management checks, and the foreground poll runs every 500 ms.
+/// Each check holds up the next protected file open by any app (~25 ms).
+#[cfg(target_os = "macos")]
+fn finder_name_once(pid: i32, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    static LAST: std::sync::Mutex<Option<(i32, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached_pid, name)) = last.as_ref()
+        && *cached_pid == pid
+    {
+        return name.clone();
+    }
+    let name = read();
+    *last = Some((pid, name.clone()));
+    name
 }
 
 /// A scriptable browser's page: its front tab over AppleScript, else the
@@ -822,6 +845,36 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicI32, AtomicUsize};
     use std::time::Instant;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_finder_name_is_read_once_per_front_process() {
+        let reads = Cell::new(0);
+        let read = |name: &str| {
+            reads.set(reads.get() + 1);
+            Some(name.to_owned())
+        };
+        let first = i32::MAX - 7;
+        let second = i32::MAX - 8;
+        assert_eq!(
+            finder_name_once(first, || read("One")).as_deref(),
+            Some("One")
+        );
+        assert_eq!(
+            finder_name_once(first, || read("Changed")).as_deref(),
+            Some("One")
+        );
+        assert_eq!(reads.get(), 1);
+        assert_eq!(
+            finder_name_once(second, || read("Two")).as_deref(),
+            Some("Two")
+        );
+        assert_eq!(
+            finder_name_once(first, || read("One again")).as_deref(),
+            Some("One again")
+        );
+        assert_eq!(reads.get(), 3);
+    }
 
     #[test]
     fn website_selectors_accept_saved_urls_ports_and_idn() {
